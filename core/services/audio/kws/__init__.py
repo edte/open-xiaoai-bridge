@@ -2,6 +2,7 @@ import asyncio
 import os
 import threading
 import time
+from collections import deque
 
 from core.ref import get_app, get_xiaoai, get_xiaozhi, set_kws
 from core.services.audio.kws.sherpa import SherpaOnnx
@@ -30,6 +31,7 @@ class _KWS:
         self.frame_size = 512
         self.sample_rate = 16000
         self.frame_duration_ms = (self.frame_size * 1000) / self.sample_rate  # 32ms per frame
+        self.pre_roll_frames = 10
 
         self.apply_runtime_config()
         self.config_manager.add_reload_listener(self._on_config_reload)
@@ -65,7 +67,12 @@ class _KWS:
         keywords_score = config.get_app_config("kws.keywords_score", 2.0)
         keywords_threshold = config.get_app_config("kws.keywords_threshold", 0.2)
         min_silence_ms = config.get_app_config("kws.min_silence_duration", 480)
-        logger.kws_event("关键词唤醒服务启动", f"关键词:[score:{keywords_score}, threshold:{keywords_threshold}], VAD:[threshold:{self.vad_threshold}, min_silence:{min_silence_ms}ms]")
+        logger.kws_event(
+            "关键词唤醒服务启动",
+            f"关键词:[score:{keywords_score}, threshold:{keywords_threshold}], "
+            f"VAD:[threshold:{self.vad_threshold}, min_silence:{min_silence_ms}ms], "
+            f"起音缓冲:{self.pre_roll_frames * self.frame_duration_ms:.0f}ms",
+        )
 
     def get_file_path(self, file_name: str):
         current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -80,79 +87,72 @@ class _KWS:
     def _detection_loop(self):
         SherpaOnnx.start()
         self.stream.start_stream()
+        pre_roll = deque(maxlen=self.pre_roll_frames)
         while True:
             # 读取缓冲区音频数据
             frames = self.stream.read(self.frame_size)
-            if len(frames) != self.frame_size * 2:
-                time.sleep(0.01)
-                continue
 
             # 在说话和监听状态时，暂停 KWS
             xiaozhi = get_xiaozhi()
             if (
-                not frames
-                or self.paused
+                self.paused
                 or (
                     xiaozhi and xiaozhi.device_state
                     in [DeviceState.LISTENING, DeviceState.SPEAKING]
                 )
             ):
+                pre_roll.clear()
+                if self.vad_active:
+                    self.vad_active = False
+                    self.vad_silence_frames = 0
+                    SherpaOnnx.reset()
+                time.sleep(0.01)
+                continue
+
+            if len(frames) != self.frame_size * 2:
                 time.sleep(0.01)
                 continue
 
             # 先进行 VAD 检测
             speech_prob = Silero.vad(frames, self.sample_rate) or 0
             is_speech = speech_prob >= self.vad_threshold
-            
+
             if is_speech:
-                # 检测到语音，立即激活
                 if not self.vad_active:
                     self.vad_active = True
                     self.vad_start_time = time.time()
-                    logger.debug("检测到语音，开始 KWS 检测", module="KWS")
-                
+                    logger.debug(
+                        f"检测到语音，开始 KWS 检测 (人声概率={speech_prob:.2f}, "
+                        f"起音缓冲={len(pre_roll) * self.frame_duration_ms:.0f}ms)",
+                        module="KWS",
+                    )
+                    frames = b"".join(pre_roll) + frames
+                    pre_roll.clear()
                 self.vad_silence_frames = 0
-                
-                # 只在有语音时才进行 KWS 检测
-                result = SherpaOnnx.kws(frames)
-                if result:
-                    logger.wakeup(result, module="KWS")
-                    self.on_message(result)
-                    # 唤醒后重置状态
+            elif self.vad_active:
+                self.vad_silence_frames += 1
+                if self.vad_silence_frames > self.vad_min_silence_frames:
+                    duration_ms = self.vad_silence_frames * self.frame_duration_ms
+                    active_duration_ms = (time.time() - self.vad_start_time) * 1000
+                    logger.debug(
+                        f"检测到持续静音（{duration_ms:.0f}ms），暂停 KWS，"
+                        f"本次 KWS 监听时长 {active_duration_ms:.0f}ms",
+                        module="KWS",
+                    )
                     self.vad_active = False
                     self.vad_silence_frames = 0
-                    
-            else:
-                # 静音处理
-                if self.vad_active:
-                    self.vad_silence_frames += 1
-                    
-                    # 在激活状态下，允许一定的静音间隙
-                    if self.vad_silence_frames <= self.vad_min_silence_frames:
-                        # 继续将音频送入 KWS，允许短暂的静音
-                        result = SherpaOnnx.kws(frames)
-                        if result:
-                            logger.wakeup(result, module="KWS")
-                            self.on_message(result)
-                            self.vad_active = False
-                            self.vad_silence_frames = 0
-                    else:
-                        # 静音超过阈值，停止处理
-                        duration_ms = self.vad_silence_frames * self.frame_duration_ms
-                        active_duration_ms = (time.time() - self.vad_start_time) * 1000 if hasattr(self, 'vad_start_time') else -1
-                        logger.debug(
-                            (
-                                f"检测到持续静音（{duration_ms:.0f}ms），暂停 KWS，"
-                                f"本次 KWS 监听时长 {active_duration_ms:.0f}ms"
-                            ),
-                            module="KWS",
-                        )
-                        self.vad_active = False
-                        self.vad_silence_frames = 0
-                        # Reset Sherpa stream to discard partial recognition state,
-                        # preventing leftover audio from the previous utterance
-                        # from combining with the next one.
-                        SherpaOnnx.reset()
+                    SherpaOnnx.reset()
+
+            if not self.vad_active:
+                pre_roll.append(frames)
+                continue
+
+            result = SherpaOnnx.kws(frames)
+            if result:
+                logger.wakeup(result, module="KWS")
+                self.on_message(result)
+                self.vad_active = False
+                self.vad_silence_frames = 0
 
     def on_message(self, text: str):
         loop = get_app().loop if get_app() else get_xiaoai().async_loop

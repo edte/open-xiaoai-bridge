@@ -16,6 +16,7 @@ from core.ref import get_speaker, get_xiaoai
 from core.services.tts.doubao import DoubaoTTS
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
+from core.utils.chat_history import list_dates, read_date
 
 
 class APIServer:
@@ -39,8 +40,10 @@ class APIServer:
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
         self.app.router.add_get("/api/health", self.handle_health)
+        self.app.router.add_get("/api/history", self.handle_history_api)
         # TTS endpoints
         self.app.router.add_post("/api/tts/doubao", self.handle_tts_doubao)
+        self.app.router.add_post("/api/tts/doubao_v3", self.handle_tts_doubao_v3)
         self.app.router.add_get("/api/tts/doubao_voices", self.handle_tts_voices)
 
     def _create_background_task(
@@ -387,6 +390,27 @@ class APIServer:
             }
         })
 
+    async def handle_tts_doubao_v3(self, request: web.Request) -> web.Response:
+        from core.services.tts.router import TTSRouter
+
+        try:
+            data = await request.json()
+            text = data.get("text")
+            if not text:
+                return web.json_response({"success": False, "error": "Missing required field: text"}, status=400)
+            speaker_id = data.get("speaker_id") or self.config.get_app_config("tts.doubao_v3.default_speaker")
+            speed = float(data.get("speed", 1.0))
+            blocking = bool(data.get("blocking", False))
+            coro = TTSRouter._play_doubao_v3(text, tts_speaker=speaker_id, tts_speed=speed)
+            if blocking:
+                await coro
+                return web.json_response({"success": True, "speaker_id": speaker_id, "message": f"TTS V3 played: {text}"})
+            self._create_background_task(coro, name="doubao_v3_tts")
+            return web.json_response({"success": True, "speaker_id": speaker_id, "message": "Playing Doubao V3 TTS in background"})
+        except Exception as exc:
+            logger.error(f"[APIServer] Doubao V3 TTS failed: {type(exc).__name__}: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
     async def handle_tts_doubao(self, request: web.Request) -> web.Response:
         """
         POST /api/tts/doubao
@@ -617,3 +641,23 @@ class APIServer:
                 {"success": False, "error": str(e)},
                 status=500
             )
+
+    async def handle_history_api(self, request: web.Request) -> web.Response:
+        """GET /api/history?date=YYYY-MM-DD"""
+        dates = list_dates()
+        date_str = request.query.get("date", "").strip()
+        if not date_str and dates:
+            date_str = dates[0]
+        items = read_date(date_str) if date_str else []
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "dates": dates,
+                    "date": date_str,
+                    "count": len(items),
+                    "items": items,
+                },
+            }
+        )
+

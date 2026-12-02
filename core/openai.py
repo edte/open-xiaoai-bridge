@@ -13,6 +13,7 @@ import aiohttp
 from core.utils.base import get_env
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
+from core.utils.chat_history import append_turn
 
 
 class OpenAIManager:
@@ -24,6 +25,9 @@ class OpenAIManager:
     _reload_listener_registered = False
     _enabled = False
     _base_url = "http://127.0.0.1:8000/v1"
+    _transport = "http"
+    _ws_sessions: dict[str, str] = {}
+    _ws_locks: dict[str, asyncio.Lock] = {}
     _api_key = ""
     _model = "gpt-4o-mini"
     _session_key = "agent:default:open-xiaoai-bridge"
@@ -78,6 +82,7 @@ class OpenAIManager:
             )
 
         cls._base_url = str(config.get("base_url", "http://127.0.0.1:8000/v1")).rstrip("/")
+        cls._transport = str(config.get("transport", "http"))
         cls._api_key = str(config.get("api_key", "") or "")
         cls._model = str(config.get("model", "gpt-4o-mini"))
         cls._session_key = str(config.get("session_key", "agent:default:open-xiaoai-bridge"))
@@ -163,7 +168,9 @@ class OpenAIManager:
 
     @classmethod
     def reset_session(cls, session_key: str | None = None):
-        cls._sessions.pop(session_key or cls._session_key, None)
+        key = session_key or cls._session_key
+        cls._sessions.pop(key, None)
+        cls._ws_sessions.pop(key, None)
 
     @classmethod
     def get_tts_speaker_for_session_key(cls, session_key: str | None = None) -> str | None:
@@ -261,6 +268,25 @@ class OpenAIManager:
     async def _request_chat_completion(cls, text: str) -> str | None:
         session_key = cls._session_key
         history = cls._sessions.setdefault(session_key, [])
+        if cls._transport == "zeroclaw":
+            response_text = await cls._request_zeroclaw(text, session_key)
+        elif cls._transport == "picoclaw":
+            response_text = await cls._request_picoclaw(text, session_key)
+        else:
+            response_text = await cls._request_openai_http(history, text)
+        if response_text:
+            cls._append_history(history, text, response_text)
+            append_turn(
+                session_key=session_key,
+                user_text=text,
+                assistant_text=response_text,
+                model=cls._model,
+                rule_prompt=cls._rule_prompt,
+            )
+        return response_text
+
+    @classmethod
+    async def _request_openai_http(cls, history: list[dict[str, str]], text: str) -> str | None:
         messages = cls._build_messages(history, text)
         payload: dict[str, Any] = {
             "model": cls._model,
@@ -288,10 +314,80 @@ class OpenAIManager:
                     message = body.get("error", body) if isinstance(body, dict) else body
                     raise RuntimeError(f"HTTP {response.status}: {message}")
 
-        response_text = cls._extract_response_text(body)
-        if response_text:
-            cls._append_history(history, text, response_text)
-        return response_text
+        return cls._extract_response_text(body)
+
+    @classmethod
+    async def _request_picoclaw(cls, text: str, session_key: str) -> str:
+        url = cls._base_url
+        headers = cls._headers()
+        lock = cls._ws_locks.setdefault(session_key, asyncio.Lock())
+        async with asyncio.timeout(cls._timeout), lock:
+            session_id = cls._ws_sessions.setdefault(session_key, uuid.uuid4().hex)
+            try:
+                logger.debug(f"[PicoClaw] Sending message to session {session_id}")
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(url, headers=headers, params={"session_id": session_id}) as socket:
+                        await socket.send_json({
+                            "type": "message.send",
+                            "id": uuid.uuid4().hex,
+                            "payload": {"content": text},
+                        })
+                        async for event in socket:
+                            if event.type == aiohttp.WSMsgType.ERROR:
+                                raise RuntimeError("PicoClaw WebSocket failed") from socket.exception()
+                            if event.type != aiohttp.WSMsgType.TEXT:
+                                continue
+                            message = event.json()
+                            payload = message.get("payload") or {}
+                            kind = message.get("type")
+                            if kind == "error":
+                                raise RuntimeError(payload.get("message") or "PicoClaw request failed")
+                            if message.get("session_id") != session_id or kind != "message.create":
+                                continue
+                            if payload.get("kind") or payload.get("thought") or payload.get("placeholder"):
+                                continue
+                            content = payload.get("content")
+                            if isinstance(content, str) and content.strip():
+                                return content.strip()
+                raise RuntimeError("PicoClaw closed the connection before replying")
+            except (Exception, asyncio.CancelledError):
+                # A timed-out reply may still be in flight. Use a new session on retry.
+                if cls._ws_sessions.get(session_key) == session_id:
+                    cls._ws_sessions.pop(session_key, None)
+                raise
+
+    @classmethod
+    async def _request_zeroclaw(cls, text: str, session_key: str) -> str:
+        url = cls._base_url
+        headers = cls._headers()
+        lock = cls._ws_locks.setdefault(session_key, asyncio.Lock())
+        async with asyncio.timeout(cls._timeout), lock:
+            session_id = cls._ws_sessions.setdefault(session_key, uuid.uuid4().hex)
+            params = {"session_id": session_id, "name": "爱丽丝音箱"}
+            try:
+                logger.debug(f"[ZeroClaw] Sending message to session {session_id}")
+                async with aiohttp.ClientSession() as client:
+                    async with client.ws_connect(url, headers=headers, params=params, protocols=("zeroclaw.v1",)) as socket:
+                        await socket.send_json({"type": "message", "content": text})
+                        async for event in socket:
+                            if event.type == aiohttp.WSMsgType.ERROR:
+                                raise RuntimeError("ZeroClaw WebSocket failed") from socket.exception()
+                            if event.type != aiohttp.WSMsgType.TEXT:
+                                continue
+                            message = event.json()
+                            kind = message.get("type")
+                            if kind == "error":
+                                raise RuntimeError(message.get("message") or message.get("content") or "ZeroClaw request failed")
+                            if kind == "done":
+                                reply = message.get("full_response")
+                                if isinstance(reply, str) and reply.strip():
+                                    return reply.strip()
+                                raise RuntimeError("ZeroClaw returned an empty reply")
+                raise RuntimeError("ZeroClaw closed the connection before replying")
+            except (Exception, asyncio.CancelledError):
+                if cls._ws_sessions.get(session_key) == session_id:
+                    cls._ws_sessions.pop(session_key, None)
+                raise
 
     @classmethod
     def _headers(cls) -> dict[str, str]:

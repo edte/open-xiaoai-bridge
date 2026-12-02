@@ -493,7 +493,7 @@ class DoubaoTTS:
     @classmethod
     def _detect_resource_id(cls, speaker: str) -> str:
         """根据音色自动检测 resource_id"""
-        if speaker in cls.VOICES_2_0:
+        if speaker in cls.VOICES_2_0 or speaker.endswith("_uranus_bigtts"):
             return "seed-tts-2.0"
         # User voice cloning speakers (S_ prefix) → seed-icl-2.0
         if speaker.startswith("S_"):

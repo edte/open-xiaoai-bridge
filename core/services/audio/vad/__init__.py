@@ -21,6 +21,7 @@ class _VAD:
         self.threshold = 0.01
         self.min_speech_duration = 250
         self.min_silence_duration = 500
+        self.pre_roll_ms = 320
 
         # 状态变量
         self.paused = True
@@ -59,12 +60,16 @@ class _VAD:
 
     def start(self):
         """启动VAD检测器"""
-        logger.vad_event("语音活动检测服务启动", f"最小语音时长={self.min_speech_duration}ms, 最小静音时长={self.min_silence_duration}ms, 阈值={self.threshold}")
+        logger.vad_event(
+            "语音活动检测服务启动",
+            f"最小语音时长={self.min_speech_duration}ms, 最小静音时长={self.min_silence_duration}ms, "
+            f"阈值={self.threshold}, 起音缓冲={self.pre_roll_ms}ms, 等待会话",
+        )
         
         self._initialize_audio_stream()
 
-        # 启动检测线程
-        self.paused = False
+        # 进入会话后再由 resume() 订阅音频，待机时由 KWS 监听。
+        self.paused = True
         self.thread = threading.Thread(target=self._detection_loop, daemon=True)
         self.thread.start()
 
@@ -89,20 +94,16 @@ class _VAD:
         self.speech_count += len(frames) // 2
         self.silence_count = 0
 
-        if self.target == "speech":
-            if not self.speech_frames:
-                # 加入静音片段（潜在的语音片段）
-                self.speech_frames.extend(self.silence_frames)
+        if self.target != "speech":
+            return
 
-        # 加入语音片段
+        if not self.speech_frames:
+            self.speech_frames.extend(self.silence_frames)
+        self.silence_frames.clear()
         self.speech_frames.extend(frames)
 
-        speech_bytes = bytes(self.speech_frames)
-
-        if (
-            self.target == "speech"
-            and self.speech_count > self.min_speech_duration * self.sample_rate / 1000
-        ):
+        if self.speech_count > self.min_speech_duration * self.sample_rate / 1000:
+            speech_bytes = bytes(self.speech_frames)
             self.pause()
             EventManager.on_speech(speech_bytes)
 
@@ -112,23 +113,20 @@ class _VAD:
         # min_silence_duration * rate / 1000 threshold below.
         self.silence_count += len(frames) // 2
         self.speech_count = 0
+        silence_elapsed = self.silence_count > self.min_silence_duration * self.sample_rate / 1000
 
         if self.target == "speech":
-            if not self.speech_frames:
-                # 如果之前没有语音片段，则将当前帧加入静音片段
-                self.silence_frames.extend(frames)
-                # 确保静音片段长度不超过 1s
-                self.silence_frames = self.silence_frames[
-                    -1 * 1 * 2 * self.sample_rate :
-                ]
-            else:
-                # 如果之前有语音片段，则将当前帧加入语音片段
-                self.speech_frames.extend(frames)
+            self.silence_frames.extend(frames)
+            pre_roll_bytes = self.sample_rate * 2 * self.pre_roll_ms // 1000
+            del self.silence_frames[:-pre_roll_bytes]
 
-        if (
-            self.target == "silence"
-            and self.silence_count > self.min_silence_duration * self.sample_rate / 1000
-        ):
+            if self.speech_frames:
+                if silence_elapsed:
+                    logger.debug("丢弃长静音前未确认的语音片段", module="VAD")
+                    self.speech_frames.clear()
+                else:
+                    self.speech_frames.extend(frames)
+        elif self.target == "silence" and silence_elapsed:
             self.pause()
             EventManager.on_silence()
 
@@ -144,7 +142,7 @@ class _VAD:
                 rate=self.sample_rate,
                 input=True,
                 frames_per_buffer=self.frame_size,
-                start=True,
+                start=False,
             )
             return True
         except Exception:

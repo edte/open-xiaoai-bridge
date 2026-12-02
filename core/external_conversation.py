@@ -174,14 +174,10 @@ class ExternalConversationController:
     async def _conversation_loop(self):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
 
-        # Mute mic → play notify → unmute.
-        # _play_notify() blocks for ~740ms (the beep duration), during which
-        # the mic is off and before_wakeup TTS echo naturally fades.
-        # VAD.resume() resets all state (speech_frames, input_bytes),
-        # so speech detection starts clean when listening begins.
+        # Keep recording off until the wakeup sound finishes.
         await self._stop_recording()
         logger.debug("Recording stopped", module=self.LOG_MODULE)
-        await self._play_notify()
+        await self._play_wakeup_sound()
         await self._start_recording()
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
@@ -561,6 +557,17 @@ class ExternalConversationController:
                 await speaker.play(text=text)
         finally:
             self._playback_token = None
+
+    async def _play_wakeup_sound(self):
+        sound_path = self._cfg("wakeup_sound")
+        speaker = get_speaker() if sound_path else None
+        if speaker:
+            try:
+                await speaker.play(server_file=sound_path, blocking=True)
+                return
+            except Exception as exc:
+                logger.debug(f"Wakeup sound error: {exc}", module=self.LOG_MODULE)
+        await self._play_notify()
 
     async def _play_notify(self):
         """Play the listening-ready notification sound via PCM buffer."""

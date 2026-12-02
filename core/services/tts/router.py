@@ -6,6 +6,7 @@ import tempfile
 import open_xiaoai_server
 
 from core.services.tts.doubao import DoubaoTTS
+from core.services.tts.doubao_v3 import DoubaoV3TTS
 from core.services.tts.mlx_audio import MLXAudioTTS
 from core.services.tts.openai import PLAYBACK_SUPPORTED_FORMATS, OpenAITTS
 from core.utils.config import ConfigManager
@@ -16,7 +17,7 @@ class TTSRouter:
     """Resolve a backend's TTS settings and play the generated response."""
 
     XIAOAI_TTS_SPEAKER = "xiaoai"
-    SUPPORTED_PROVIDERS = frozenset(("xiaoai", "doubao", "openai", "mlx_audio"))
+    SUPPORTED_PROVIDERS = frozenset(("xiaoai", "doubao", "doubao_v3", "openai", "mlx_audio"))
 
     @classmethod
     def resolve_provider(
@@ -63,6 +64,14 @@ class TTSRouter:
                     tts_speaker=tts_speaker,
                     tts_speed=tts_speed,
                     playback_token=playback_token,
+                )
+                return
+
+            if provider == "doubao_v3":
+                await cls._play_doubao_v3(
+                    text,
+                    tts_speaker=tts_speaker,
+                    tts_speed=tts_speed,
                 )
                 return
 
@@ -128,6 +137,56 @@ class TTSRouter:
                 sample_rate=24000,
                 playback_token=playback_token,
             )
+
+    @classmethod
+    async def _play_doubao_v3(
+        cls,
+        text: str,
+        *,
+        tts_speaker: str | None,
+        tts_speed: float,
+    ) -> None:
+        tts_config = ConfigManager.instance().get_app_config("tts.doubao_v3", {})
+        speaker_override = (
+            tts_speaker
+            if tts_speaker and tts_speaker != cls.XIAOAI_TTS_SPEAKER
+            else None
+        )
+        tts = DoubaoV3TTS.from_config(
+            tts_config,
+            speaker_override=speaker_override,
+            speed_override=tts_speed,
+        )
+        audio = await tts.synthesize(text)
+        ext = tts.audio_format if tts.audio_format in PLAYBACK_SUPPORTED_FORMATS else "mp3"
+        temporary_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="doubao_v3_tts_",
+                suffix=f".{ext}",
+                delete=False,
+            ) as audio_file:
+                temporary_path = audio_file.name
+                audio_file.write(audio)
+
+            from core.ref import get_speaker
+
+            speaker = get_speaker()
+            if not speaker:
+                raise RuntimeError("Speaker manager is not available")
+            played = await speaker.play_server_file(
+                file_path=temporary_path,
+                blocking=True,
+                sample_rate=tts.sample_rate,
+            )
+            if played is False:
+                raise RuntimeError("SpeakerManager.play_server_file returned false")
+        finally:
+            if temporary_path:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
 
     @classmethod
     async def _play_openai_compatible(
