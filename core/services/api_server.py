@@ -39,6 +39,7 @@ class APIServer:
         self.app.router.add_get("/api/status", self.handle_get_status)
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
+        self.app.router.add_post("/api/xiaoai/ask", self.handle_xiaoai_ask)
         self.app.router.add_get("/api/health", self.handle_health)
         self.app.router.add_get("/api/history", self.handle_history_api)
         # TTS endpoints
@@ -376,6 +377,48 @@ class APIServer:
                 {"success": False, "error": str(e)},
                 status=500
             )
+
+    async def handle_xiaoai_ask(self, request: web.Request) -> web.Response:
+        """
+        POST /api/xiaoai/ask
+        Forward a natural Chinese text command to the local XiaoAI assistant
+        (e.g. Mi Home / Mijia device control), silently by default.
+
+        Request body:
+            {
+                "text": "打开客厅灯",
+                "silent": true
+            }
+        """
+        try:
+            data = await request.json()
+            text = str(data.get("text") or "").strip()
+            if not text:
+                return web.json_response(
+                    {"success": False, "error": "Missing required field: text"},
+                    status=400,
+                )
+            silent = bool(data.get("silent", True))
+
+            speaker = get_speaker()
+            if not speaker:
+                return web.json_response(
+                    {"success": False, "error": "Speaker not initialized"},
+                    status=503,
+                )
+
+            logger.info(f"[APIServer] XiaoAI ask: text={text!r}, silent={silent}")
+            ok = await speaker.ask_xiaoai(text, silent=silent)
+            logger.debug(f"[APIServer] XiaoAI ask result: ok={ok}, text={text!r}")
+            if not ok:
+                return web.json_response(
+                    {"success": False, "error": "XiaoAI command execution failed", "text": text, "silent": silent},
+                    status=502,
+                )
+            return web.json_response({"success": True, "text": text, "silent": silent})
+        except Exception as exc:
+            logger.error(f"[APIServer] XiaoAI ask failed: {type(exc).__name__}: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """
