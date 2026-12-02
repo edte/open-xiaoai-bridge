@@ -5,6 +5,7 @@ including Hermes Agent API server mode.
 """
 
 import asyncio
+import time
 import uuid
 from typing import Any
 
@@ -27,7 +28,9 @@ class OpenAIManager:
     _base_url = "http://127.0.0.1:8000/v1"
     _transport = "http"
     _ws_sessions: dict[str, str] = {}
+    _ws_last_activity: dict[str, float] = {}
     _ws_locks: dict[str, asyncio.Lock] = {}
+    _session_idle_timeout = 1200.0
     _api_key = ""
     _model = "gpt-4o-mini"
     _session_key = "agent:default:open-xiaoai-bridge"
@@ -89,6 +92,7 @@ class OpenAIManager:
         cls._session_header = str(config.get("session_header", "X-Hermes-Session-Key") or "").strip()
         cls._system_prompt = str(config.get("system_prompt", "") or "")
         cls._timeout = int(config.get("response_timeout", 120))
+        cls._session_idle_timeout = max(0.0, float(config.get("session_idle_timeout", 1200)))
         cls._history_max_messages = max(0, int(config.get("history_max_messages", 20)))
         cls._temperature = cls._optional_float(config.get("temperature"))
         cls._max_tokens = cls._optional_int(config.get("max_tokens"))
@@ -171,6 +175,29 @@ class OpenAIManager:
         key = session_key or cls._session_key
         cls._sessions.pop(key, None)
         cls._ws_sessions.pop(key, None)
+        cls._ws_last_activity.pop(key, None)
+
+    @classmethod
+    def _resolve_ws_session_id(cls, session_key: str) -> str:
+        now = time.monotonic()
+        session_id = cls._ws_sessions.get(session_key)
+        last_ts = cls._ws_last_activity.get(session_key)
+        if (
+            session_id
+            and cls._session_idle_timeout > 0
+            and last_ts is not None
+            and (now - last_ts) > cls._session_idle_timeout
+        ):
+            logger.debug(
+                f"[OpenAI] Session {session_id} idle for {int(now - last_ts)}s "
+                f"(> {int(cls._session_idle_timeout)}s), starting a new voice session"
+            )
+            session_id = None
+        if not session_id:
+            session_id = f"voice-{uuid.uuid4().hex}"
+            cls._ws_sessions[session_key] = session_id
+        cls._ws_last_activity[session_key] = now
+        return session_id
 
     @classmethod
     def get_tts_speaker_for_session_key(cls, session_key: str | None = None) -> str | None:
@@ -322,7 +349,7 @@ class OpenAIManager:
         headers = cls._headers()
         lock = cls._ws_locks.setdefault(session_key, asyncio.Lock())
         async with asyncio.timeout(cls._timeout), lock:
-            session_id = cls._ws_sessions.setdefault(session_key, uuid.uuid4().hex)
+            session_id = cls._resolve_ws_session_id(session_key)
             try:
                 logger.debug(f"[PicoClaw] Sending message to session {session_id}")
                 async with aiohttp.ClientSession() as session:
@@ -348,12 +375,14 @@ class OpenAIManager:
                                 continue
                             content = payload.get("content")
                             if isinstance(content, str) and content.strip():
+                                cls._ws_last_activity[session_key] = time.monotonic()
                                 return content.strip()
                 raise RuntimeError("PicoClaw closed the connection before replying")
             except (Exception, asyncio.CancelledError):
                 # A timed-out reply may still be in flight. Use a new session on retry.
                 if cls._ws_sessions.get(session_key) == session_id:
                     cls._ws_sessions.pop(session_key, None)
+                    cls._ws_last_activity.pop(session_key, None)
                 raise
 
     @classmethod
@@ -362,7 +391,7 @@ class OpenAIManager:
         headers = cls._headers()
         lock = cls._ws_locks.setdefault(session_key, asyncio.Lock())
         async with asyncio.timeout(cls._timeout), lock:
-            session_id = cls._ws_sessions.setdefault(session_key, uuid.uuid4().hex)
+            session_id = cls._resolve_ws_session_id(session_key)
             params = {"session_id": session_id, "name": "爱丽丝音箱"}
             try:
                 logger.debug(f"[ZeroClaw] Sending message to session {session_id}")
@@ -381,12 +410,14 @@ class OpenAIManager:
                             if kind == "done":
                                 reply = message.get("full_response")
                                 if isinstance(reply, str) and reply.strip():
+                                    cls._ws_last_activity[session_key] = time.monotonic()
                                     return reply.strip()
                                 raise RuntimeError("ZeroClaw returned an empty reply")
                 raise RuntimeError("ZeroClaw closed the connection before replying")
             except (Exception, asyncio.CancelledError):
                 if cls._ws_sessions.get(session_key) == session_id:
                     cls._ws_sessions.pop(session_key, None)
+                    cls._ws_last_activity.pop(session_key, None)
                 raise
 
     @classmethod

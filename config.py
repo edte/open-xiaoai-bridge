@@ -148,6 +148,7 @@ APP_CONFIG = {
         "temperature": 1.2,
         "max_tokens": 1536,
         "history_max_messages": 20,
+        "session_idle_timeout": 1200,
         "response_timeout": 120,
         "tts_provider": "doubao_v3",
         "tts_speed": 1.0,
