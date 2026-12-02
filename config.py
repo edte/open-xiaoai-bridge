@@ -85,8 +85,19 @@ APP_CONFIG = {
         "gain": 1.8,
     },
     "asr": {
-        "model": "sense_voice",
+        "model": "doubao",
         "int8": True,
+        "doubao": {
+            "mode": "standard",
+            "app_key": "",
+            "access_key": "",
+            "resource_id": "volc.seedasr.auc",
+            "language": "",
+            "submit_timeout": 10,
+            "query_timeout": 10,
+            "poll_interval": 0.2,
+            "max_wait_seconds": 20,
+        },
     },
     "xiaozhi": {
         "OTA_URL": "http://127.0.0.1:8003/xiaozhi/ota/",
