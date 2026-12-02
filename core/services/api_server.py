@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 from collections.abc import Coroutine
+from functools import partial
 from typing import Any
 
 import open_xiaoai_server
@@ -17,6 +18,12 @@ from core.services.tts.doubao import DoubaoTTS
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
 from core.utils.chat_history import list_dates, read_date
+
+_dumps_utf8 = partial(json.dumps, ensure_ascii=False)
+
+
+def _json_utf8(data: Any, status: int = 200) -> web.Response:
+    return web.json_response(data, status=status, dumps=_dumps_utf8)
 
 
 class APIServer:
@@ -419,14 +426,14 @@ class APIServer:
             ok = await speaker.ask_xiaoai(text, silent=silent)
             logger.debug(f"[APIServer] XiaoAI ask result: ok={ok}, text={text!r}")
             if not ok:
-                return web.json_response(
+                return _json_utf8(
                     {"success": False, "error": "XiaoAI command execution failed", "text": text, "silent": silent},
                     status=502,
                 )
-            return web.json_response({"success": True, "text": text, "silent": silent})
+            return _json_utf8({"success": True, "text": text, "silent": silent})
         except Exception as exc:
             logger.error(f"[APIServer] XiaoAI ask failed: {type(exc).__name__}: {exc}")
-            return web.json_response({"success": False, "error": str(exc)}, status=500)
+            return _json_utf8({"success": False, "error": str(exc)}, status=500)
 
     async def handle_mijia_login_page(self, request: web.Request) -> web.Response:
         """GET /api/mijia/login — browser page to scan Mi Home QR code."""
@@ -532,10 +539,10 @@ startLogin(false);
             svc = get_mijia_service()
             devices = await asyncio.to_thread(svc.list_devices, refresh)
             scenes = await asyncio.to_thread(svc.list_scenes)
-            return web.json_response({"success": True, "data": {"devices": devices, "scenes": scenes}})
+            return _json_utf8({"success": True, "data": {"devices": devices, "scenes": scenes}})
         except Exception as exc:
             logger.error(f"[APIServer] Mijia list devices failed: {exc}")
-            return web.json_response({"success": False, "error": str(exc)}, status=500)
+            return _json_utf8({"success": False, "error": str(exc)}, status=500)
 
     async def handle_mijia_device_status(self, request: web.Request) -> web.Response:
         from core.services.mijia import get_mijia_service
@@ -551,10 +558,10 @@ startLogin(false);
                 dev_name=dev_name,
                 prop_names=prop_names,
             )
-            return web.json_response({"success": True, "data": result})
+            return _json_utf8({"success": True, "data": result})
         except Exception as exc:
             logger.error(f"[APIServer] Mijia device status failed: {exc}")
-            return web.json_response({"success": False, "error": str(exc)}, status=500)
+            return _json_utf8({"success": False, "error": str(exc)}, status=500)
 
     async def handle_mijia_device_control(self, request: web.Request) -> web.Response:
         from core.services.mijia import get_mijia_service
@@ -584,11 +591,11 @@ startLogin(false);
                     dev_name=dev_name,
                 )
             else:
-                return web.json_response({"success": False, "error": "Missing prop_name or action_name"}, status=400)
-            return web.json_response({"success": True, "data": result})
+                return _json_utf8({"success": False, "error": "Missing prop_name or action_name"}, status=400)
+            return _json_utf8({"success": True, "data": result})
         except Exception as exc:
             logger.error(f"[APIServer] Mijia device control failed: {exc}")
-            return web.json_response({"success": False, "error": str(exc)}, status=500)
+            return _json_utf8({"success": False, "error": str(exc)}, status=500)
 
     async def handle_mijia_scene_run(self, request: web.Request) -> web.Response:
         from core.services.mijia import get_mijia_service
@@ -597,12 +604,12 @@ startLogin(false);
             data = await request.json()
             scene = str(data.get("scene") or data.get("scene_id") or data.get("name") or "").strip()
             if not scene:
-                return web.json_response({"success": False, "error": "Missing required field: scene"}, status=400)
+                return _json_utf8({"success": False, "error": "Missing required field: scene"}, status=400)
             result = await asyncio.to_thread(get_mijia_service().run_scene, scene)
-            return web.json_response({"success": True, "data": result})
+            return _json_utf8({"success": True, "data": result})
         except Exception as exc:
             logger.error(f"[APIServer] Mijia scene run failed: {exc}")
-            return web.json_response({"success": False, "error": str(exc)}, status=500)
+            return _json_utf8({"success": False, "error": str(exc)}, status=500)
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """
