@@ -40,6 +40,14 @@ class APIServer:
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
         self.app.router.add_post("/api/xiaoai/ask", self.handle_xiaoai_ask)
+        # Mijia endpoints
+        self.app.router.add_get("/api/mijia/login", self.handle_mijia_login_page)
+        self.app.router.add_post("/api/mijia/login/start", self.handle_mijia_login_start)
+        self.app.router.add_get("/api/mijia/login/status", self.handle_mijia_login_status)
+        self.app.router.add_get("/api/mijia/devices", self.handle_mijia_devices)
+        self.app.router.add_post("/api/mijia/device/status", self.handle_mijia_device_status)
+        self.app.router.add_post("/api/mijia/device/control", self.handle_mijia_device_control)
+        self.app.router.add_post("/api/mijia/scene/run", self.handle_mijia_scene_run)
         self.app.router.add_get("/api/health", self.handle_health)
         self.app.router.add_get("/api/history", self.handle_history_api)
         # TTS endpoints
@@ -418,6 +426,182 @@ class APIServer:
             return web.json_response({"success": True, "text": text, "silent": silent})
         except Exception as exc:
             logger.error(f"[APIServer] XiaoAI ask failed: {type(exc).__name__}: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_login_page(self, request: web.Request) -> web.Response:
+        """GET /api/mijia/login — browser page to scan Mi Home QR code."""
+        html = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>米家扫码登录 - 爱丽丝</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; background:#f6f7f9; color:#1f2937; }
+  .card { background:#fff; border-radius:16px; padding:28px 32px; box-shadow:0 8px 30px rgba(0,0,0,.08); text-align:center; max-width:360px; width:90%; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  p { font-size:14px; color:#6b7280; margin:0 0 18px; }
+  img { width:220px; height:220px; border-radius:8px; border:1px solid #e5e7eb; display:none; margin:0 auto 14px; }
+  .status { font-size:14px; font-weight:500; margin:10px 0; }
+  .ok { color:#059669; } .err { color:#dc2626; }
+  button { background:#111827; color:#fff; border:none; border-radius:8px; padding:8px 16px; font-size:13px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>米家扫码登录</h1>
+  <p>打开手机 <strong>米家 App</strong>（右上角「+」→ 扫一扫）扫描下方二维码</p>
+  <img id="qr" alt="米家登录二维码" />
+  <div id="status" class="status">正在获取二维码...</div>
+  <button id="refresh" onclick="startLogin(true)" style="display:none">刷新二维码</button>
+</div>
+<script>
+let timer = null;
+async function startLogin(force=false) {
+  clearInterval(timer);
+  const st = document.getElementById('status');
+  const qr = document.getElementById('qr');
+  const btn = document.getElementById('refresh');
+  st.className = 'status'; st.textContent = '正在获取二维码...'; btn.style.display = 'none';
+  try {
+    const res = await fetch('/api/mijia/login/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({force})});
+    const body = await res.json();
+    if (!body.success) throw new Error(body.error || '获取失败');
+    const data = body.data || {};
+    if (data.status === 'logged_in') {
+      qr.style.display = 'none'; st.className = 'status ok'; st.textContent = '已登录米家账号！现在可以直接让爱丽丝查询和控制设备。'; btn.style.display = 'inline-block'; return;
+    }
+    if (data.qr_url) { qr.src = data.qr_url; qr.style.display = 'block'; }
+    st.textContent = '等待米家 App 扫码确认...';
+    timer = setInterval(checkStatus, 2000);
+  } catch (e) {
+    st.className = 'status err'; st.textContent = '失败：' + e.message; btn.style.display = 'inline-block';
+  }
+}
+async function checkStatus() {
+  try {
+    const res = await fetch('/api/mijia/login/status');
+    const body = await res.json();
+    const data = body.data || {};
+    const st = document.getElementById('status');
+    const qr = document.getElementById('qr');
+    const btn = document.getElementById('refresh');
+    if (data.status === 'logged_in') {
+      clearInterval(timer); qr.style.display = 'none'; st.className = 'status ok';
+      st.textContent = '登录成功！现在可以直接问爱丽丝房间温度或控制米家设备。';
+    } else if (data.status === 'error') {
+      clearInterval(timer); st.className = 'status err'; st.textContent = '登录失败：' + (data.error || '超时'); btn.style.display = 'inline-block';
+    }
+  } catch {}
+}
+startLogin(false);
+</script>
+</body>
+</html>"""
+        return web.Response(text=html, content_type="text/html", charset="utf-8")
+
+    async def handle_mijia_login_start(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        force = bool((body or {}).get("force", False))
+        try:
+            data = await asyncio.to_thread(get_mijia_service().start_qr_login, force)
+            return web.json_response({"success": True, "data": data})
+        except Exception as exc:
+            logger.error(f"[APIServer] Mijia login start failed: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_login_status(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        try:
+            data = await asyncio.to_thread(get_mijia_service().get_login_status)
+            return web.json_response({"success": True, "data": data})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_devices(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        refresh = request.query.get("refresh", "").lower() in ("1", "true", "yes")
+        try:
+            svc = get_mijia_service()
+            devices = await asyncio.to_thread(svc.list_devices, refresh)
+            scenes = await asyncio.to_thread(svc.list_scenes)
+            return web.json_response({"success": True, "data": {"devices": devices, "scenes": scenes}})
+        except Exception as exc:
+            logger.error(f"[APIServer] Mijia list devices failed: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_device_status(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        try:
+            data = await request.json()
+            did = data.get("did")
+            dev_name = data.get("dev_name") or data.get("device_name")
+            prop_names = data.get("prop_names")
+            result = await asyncio.to_thread(
+                get_mijia_service().get_device_status,
+                did=did,
+                dev_name=dev_name,
+                prop_names=prop_names,
+            )
+            return web.json_response({"success": True, "data": result})
+        except Exception as exc:
+            logger.error(f"[APIServer] Mijia device status failed: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_device_control(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        try:
+            data = await request.json()
+            did = data.get("did")
+            dev_name = data.get("dev_name") or data.get("device_name")
+            prop_name = data.get("prop_name")
+            action_name = data.get("action_name")
+            value = data.get("value")
+            svc = get_mijia_service()
+            if prop_name:
+                result = await asyncio.to_thread(
+                    svc.set_device_property,
+                    prop_name=str(prop_name),
+                    value=value,
+                    did=did,
+                    dev_name=dev_name,
+                )
+            elif action_name:
+                result = await asyncio.to_thread(
+                    svc.run_device_action,
+                    action_name=str(action_name),
+                    value=value if isinstance(value, list) else None,
+                    did=did,
+                    dev_name=dev_name,
+                )
+            else:
+                return web.json_response({"success": False, "error": "Missing prop_name or action_name"}, status=400)
+            return web.json_response({"success": True, "data": result})
+        except Exception as exc:
+            logger.error(f"[APIServer] Mijia device control failed: {exc}")
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_mijia_scene_run(self, request: web.Request) -> web.Response:
+        from core.services.mijia import get_mijia_service
+
+        try:
+            data = await request.json()
+            scene = str(data.get("scene") or data.get("scene_id") or data.get("name") or "").strip()
+            if not scene:
+                return web.json_response({"success": False, "error": "Missing required field: scene"}, status=400)
+            result = await asyncio.to_thread(get_mijia_service().run_scene, scene)
+            return web.json_response({"success": True, "data": result})
+        except Exception as exc:
+            logger.error(f"[APIServer] Mijia scene run failed: {exc}")
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
     async def handle_health(self, request: web.Request) -> web.Response:
