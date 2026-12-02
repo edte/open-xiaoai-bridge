@@ -17,8 +17,37 @@ Key design decisions:
 
 import asyncio
 import os
+import re
 
 import open_xiaoai_server
+
+_PUNCT_RE = re.compile(r"[\s，。！？,.!?、~～…·\"'“”‘’()（）]+")
+_NOISE_FILLERS = frozenset({"嗯", "啊", "哦", "呃", "额", "唉", "哎", "唔", "噢", "呵", "哈", "哼"})
+_EXIT_MAX_SHORT_LEN = 4
+
+
+def _normalize_utterance(text: str) -> str:
+    return _PUNCT_RE.sub("", str(text or "")).strip().lower()
+
+
+def _is_noise_utterance(text: str) -> bool:
+    normalized = _normalize_utterance(text)
+    return not normalized or normalized in _NOISE_FILLERS
+
+
+def _match_exit_keyword(text: str, exit_keywords: list[str]) -> str | None:
+    normalized = _normalize_utterance(text)
+    if not normalized:
+        return None
+    for kw in exit_keywords:
+        norm_kw = _normalize_utterance(kw)
+        if not norm_kw:
+            continue
+        if normalized == norm_kw:
+            return kw
+        if len(normalized) <= _EXIT_MAX_SHORT_LEN and norm_kw in normalized:
+            return kw
+    return None
 
 from core.ref import get_speaker, get_vad
 from core.utils.config import ConfigManager
@@ -178,6 +207,7 @@ class ExternalConversationController:
         await self._stop_recording()
         logger.debug("Recording stopped", module=self.LOG_MODULE)
         await self._play_wakeup_sound()
+        await asyncio.sleep(0.15)
         await self._start_recording()
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
@@ -222,15 +252,15 @@ class ExternalConversationController:
         from core.services.audio.asr import ASRService
 
         text = ASRService.asr(speech_bytes, sample_rate=16000)
-        if not text:
-            logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
+        if _is_noise_utterance(text):
+            logger.debug(f"ASR noise/empty ignored: {text!r}", module=self.LOG_MODULE)
             return "continue"
 
-        # 3. Check exit keywords
-        for kw in self.exit_keywords:
-            if kw in text:
-                logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
-                return "exit"
+        # 3. Check exit keywords (exact or short command only)
+        matched_exit = _match_exit_keyword(text, self.exit_keywords)
+        if matched_exit:
+            logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
+            return "exit"
 
         # 4. Send to backend and wait for response
         full_text = text
@@ -249,18 +279,11 @@ class ExternalConversationController:
                 await speaker.play(text="抱歉，我没有收到回复")
             return "continue"
 
-        # 5. Stop recording → TTS → Notify → Start recording → Wait for silence
-        #    Mic is off during TTS and notify, so no echo is captured.
-        #    _play_notify() blocks for ~740ms (the beep duration),
-        #    enough for TTS echo to fade. After starting recording, we wait
-        #    for silence to ensure any residual echo or buffered audio clears.
-        #    VAD.resume() resets all state, so speech detection starts clean.
+        # 5. Stop recording → TTS → brief acoustic tail fade → Start recording
         await self._stop_recording()
         await self._play_tts(str(response))
-        await self._play_notify()
+        await asyncio.sleep(0.2)
         await self._start_recording()
-        logger.debug("Recording started, waiting for silence...", module=self.LOG_MODULE)
-        await self._wait_for_silence(vad)
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
         return "continue"
@@ -272,10 +295,13 @@ class ExternalConversationController:
             logger.debug("XiaoAI native ASR turn timed out", module=self.LOG_MODULE)
             return "timeout"
 
-        for kw in self.exit_keywords:
-            if kw in text:
-                logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
-                return "exit"
+        if _is_noise_utterance(text):
+            return "continue"
+
+        matched_exit = _match_exit_keyword(text, self.exit_keywords)
+        if matched_exit:
+            logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
+            return "exit"
 
         full_text = text
         if self.backend._rule_prompt:
