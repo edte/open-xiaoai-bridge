@@ -167,6 +167,7 @@ APP_CONFIG = {
         "session_tts_speakers": {},
         "exit_keywords": ["退出", "停止", "再见", "拜拜", "退下", "Bye bye", "Bye byイ", "Byイ bye"],
         "rule_prompt": "注意：请用适合朗读的纯文字直接回答，不要使用 Markdown、星号、代码块或列表符号。日常问题用一句话，尽量控制在30字以内。用户明确要求详细说明时再展开。只听到唤醒词时回“我在”。句子无法理解时只说“没听清，请再说一次”。",
+        "rule_prompt_url": "http://192.168.31.1:18800/api/workspace/settings/voice",
         "rule_prompt_for_skill": "",
         "extra_body": {},
     },

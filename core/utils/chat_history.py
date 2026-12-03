@@ -14,6 +14,9 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 def clean_user_text(text: str, rule_prompt: str = "") -> str:
     """Strip appended rule_prompt suffix from user text before saving."""
+    marker = "\n[语音规则]\n"
+    if marker in text:
+        text = text.split(marker, 1)[0]
     if rule_prompt:
         suffix = "\n" + rule_prompt
         if text.endswith(suffix):

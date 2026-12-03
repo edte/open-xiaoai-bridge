@@ -263,9 +263,12 @@ class ExternalConversationController:
             return "exit"
 
         # 4. Send to backend and wait for response
-        full_text = text
-        if self.backend._rule_prompt:
-            full_text = text + "\n" + self.backend._rule_prompt
+        rule_prompt = (
+            await self.backend.get_rule_prompt()
+            if hasattr(self.backend, "get_rule_prompt")
+            else getattr(self.backend, "_rule_prompt", "")
+        )
+        full_text = f"{text}\n[语音规则]\n{rule_prompt}" if rule_prompt else text
         # 先发出请求（不阻塞等回复），立即播"咻"给用户即时反馈，再等回复
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
         # 后者会立即清掉 Future，导致后续 _wait_response 拿不到回复
@@ -303,9 +306,12 @@ class ExternalConversationController:
             logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
             return "exit"
 
-        full_text = text
-        if self.backend._rule_prompt:
-            full_text = text + "\n" + self.backend._rule_prompt
+        rule_prompt = (
+            await self.backend.get_rule_prompt()
+            if hasattr(self.backend, "get_rule_prompt")
+            else getattr(self.backend, "_rule_prompt", "")
+        )
+        full_text = f"{text}\n[语音规则]\n{rule_prompt}" if rule_prompt else text
         response = await self.backend.send(full_text, wait_response=True)
         if response is None:
             logger.warning(f"No response from {self.BACKEND_NAME}", module=self.LOG_MODULE)

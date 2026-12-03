@@ -468,9 +468,8 @@ class MainApp:
     ) -> str | None:
         """Send message to the OpenAI-compatible service and play the reply."""
         try:
-            full_text = text
-            if OpenAIManager._rule_prompt:
-                full_text = text + "\n" + OpenAIManager._rule_prompt
+            rule_prompt = await OpenAIManager.get_rule_prompt()
+            full_text = f"{text}\n[语音规则]\n{rule_prompt}" if rule_prompt else text
             return await OpenAIManager.send_and_play_reply(
                 full_text,
                 wait_response=wait_response,

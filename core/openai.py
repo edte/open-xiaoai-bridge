@@ -49,6 +49,10 @@ class OpenAIManager:
     _session_tts_speakers: dict[str, str] = {}
     _tts_speed = 1.0
     _rule_prompt = ""
+    _rule_prompt_url = ""
+    _rule_prompt_cache: str | None = None
+    _rule_prompt_cache_ts: float = 0.0
+    _rule_prompt_cache_ttl: float = 5.0
     _rule_prompt_for_skill = ""
     _sessions: dict[str, list[dict[str, str]]] = {}
     _response_events: dict[str, asyncio.Future] = {}
@@ -117,6 +121,9 @@ class OpenAIManager:
         )
         cls._tts_speed = float(config.get("tts_speed", 1.0))
         cls._rule_prompt = str(config.get("rule_prompt", "") or "")
+        cls._rule_prompt_url = str(config.get("rule_prompt_url", "") or "").strip()
+        cls._rule_prompt_cache = None
+        cls._rule_prompt_cache_ts = 0.0
         cls._rule_prompt_for_skill = str(config.get("rule_prompt_for_skill", "") or "")
 
         if cls._enabled:
@@ -135,6 +142,43 @@ class OpenAIManager:
         if value is None or value == "":
             return None
         return int(value)
+
+    @classmethod
+    async def get_rule_prompt(cls) -> str:
+        """Fetch live voice rule prompt from rule_prompt_url (cached briefly), falling back to config rule_prompt."""
+        url = cls._rule_prompt_url
+        if not url:
+            return cls._rule_prompt
+
+        now = time.monotonic()
+        if (
+            cls._rule_prompt_cache is not None
+            and (now - cls._rule_prompt_cache_ts) < cls._rule_prompt_cache_ttl
+        ):
+            return cls._rule_prompt_cache
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=1.0)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if isinstance(data, dict) and "content" in data:
+                            content = str(data.get("content") or "").strip()
+                            cls._rule_prompt_cache = content
+                            cls._rule_prompt_cache_ts = now
+                            cls._rule_prompt = content
+                            logger.debug(
+                                f"[OpenAI] Loaded live voice rule prompt ({len(content)} chars) from {url}"
+                            )
+                            return content
+                    logger.warning(
+                        f"[OpenAI] Failed to load voice rule prompt from {url}: HTTP {resp.status}"
+                    )
+        except Exception as exc:
+            logger.warning(f"[OpenAI] Voice rule prompt fetch failed ({url}): {exc}")
+
+        return cls._rule_prompt_cache if cls._rule_prompt_cache is not None else cls._rule_prompt
 
     @classmethod
     async def connect(cls) -> bool:
