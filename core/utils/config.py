@@ -1,3 +1,4 @@
+import json
 import re
 import socket
 import threading
@@ -10,9 +11,160 @@ import requests
 from core.utils.config_loader import (
     ensure_config_module_loaded,
     get_config_path,
+    get_runtime_settings_path,
     load_config_module,
 )
 from core.utils.file import read_file, write_file
+from core.utils.logger import logger
+
+# Only non-secret runtime tuning keys may be overridden via runtime_settings.json.
+# Credentials and executable Python hooks live exclusively in root-owned config.py.
+RUNTIME_SETTINGS_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "wakeup.keywords",
+        "wakeup.timeout",
+        "kws",
+        "vad",
+        "audio_input",
+        "xiaoai",
+        "openai.tts_provider",
+        "openai.tts_speaker",
+        "openai.tts_speed",
+        "openai.session_tts_speakers",
+        "openai.exit_keywords",
+        "openai.session_idle_timeout",
+        "openai.response_timeout",
+        "openai.streaming_tts",
+        "tts.doubao_v3.default_speaker",
+        "tts.doubao_v3.speed",
+        "tts.doubao_v3.instructions",
+        "asr.doubao.poll_interval",
+        "asr.doubao.language",
+        "asr.doubao.max_wait_seconds",
+    }
+)
+
+RUNTIME_SETTINGS_BLOCKED_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "access_key",
+        "app_key",
+        "app_id",
+        "token",
+        "auth_token",
+        "secret",
+        "password",
+        "before_wakeup",
+        "after_wakeup",
+        "base_url",
+    }
+)
+
+
+def _clone_config_value(value: Any) -> Any:
+    """Clone dicts/lists without trying to deepcopy Python callables/hooks."""
+    if isinstance(value, dict):
+        return {k: _clone_config_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_config_value(v) for v in value]
+    return value
+
+
+def _strip_blocked_keys(value: Any, prefix: str) -> Any:
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_lower = str(k).strip().lower()
+            full_path = f"{prefix}.{k}" if prefix else str(k)
+            if key_lower in RUNTIME_SETTINGS_BLOCKED_KEYS:
+                logger.warning(
+                    f"[Config] Rejected protected key in runtime_settings.json: {full_path}"
+                )
+                continue
+            cleaned[k] = _strip_blocked_keys(v, full_path)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_blocked_keys(item, prefix) for item in value]
+    return value
+
+
+def _deep_merge_safe(base: dict[str, Any], patch: dict[str, Any], prefix: str) -> dict[str, Any]:
+    merged = _clone_config_value(base)
+    for k, v in patch.items():
+        key_lower = str(k).strip().lower()
+        full_path = f"{prefix}.{k}" if prefix else str(k)
+        if key_lower in RUNTIME_SETTINGS_BLOCKED_KEYS:
+            logger.warning(
+                f"[Config] Rejected protected key in runtime_settings.json: {full_path}"
+            )
+            continue
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_safe(merged[k], v, full_path)
+        else:
+            merged[k] = _strip_blocked_keys(v, full_path)
+    return merged
+
+
+def apply_runtime_settings_overlay(
+    base_config: dict[str, Any], overlay: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge allowlisted non-secret runtime settings onto a cloned base APP_CONFIG."""
+    merged = _clone_config_value(base_config)
+    if not isinstance(overlay, dict) or not overlay:
+        return merged
+
+    def _apply_node(target: dict[str, Any], patch: dict[str, Any], prefix: str) -> None:
+        for key, value in patch.items():
+            key_str = str(key)
+            full_path = f"{prefix}.{key_str}" if prefix else key_str
+            if key_str.strip().lower() in RUNTIME_SETTINGS_BLOCKED_KEYS:
+                logger.warning(
+                    f"[Config] Rejected protected key in runtime_settings.json: {full_path}"
+                )
+                continue
+
+            if full_path in RUNTIME_SETTINGS_ALLOWLIST:
+                if isinstance(value, dict) and isinstance(target.get(key_str), dict):
+                    target[key_str] = _deep_merge_safe(target[key_str], value, full_path)
+                else:
+                    target[key_str] = _strip_blocked_keys(value, full_path)
+                continue
+
+            child_prefix = f"{full_path}."
+            if isinstance(value, dict) and any(
+                allowed.startswith(child_prefix) for allowed in RUNTIME_SETTINGS_ALLOWLIST
+            ):
+                if not isinstance(target.get(key_str), dict):
+                    target[key_str] = {}
+                _apply_node(target[key_str], value, full_path)
+                continue
+
+            logger.warning(
+                f"[Config] Ignored non-allowlisted key in runtime_settings.json: {full_path}"
+            )
+
+    _apply_node(merged, overlay, "")
+    return merged
+
+
+def load_runtime_settings_file(path: Path) -> dict[str, Any]:
+    """Load optional JSON runtime_settings.json safely."""
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            logger.warning(
+                f"[Config] runtime_settings.json must be a JSON object ({path}); ignoring"
+            )
+            return {}
+        return data
+    except Exception as exc:
+        logger.warning(f"[Config] Failed to read runtime_settings.json ({path}): {exc}")
+        return {}
 
 
 class ConfigManager:
@@ -35,6 +187,7 @@ class ConfigManager:
         self._state_lock = threading.RLock()
         self._reload_listeners: list[Callable[[dict[str, Any], dict[str, Any]], None]] = []
         self._config_path = get_config_path()
+        self._runtime_settings_path = get_runtime_settings_path()
         self._config_module_name = "config"
 
         ensure_config_module_loaded()
@@ -52,16 +205,21 @@ class ConfigManager:
         self._initialize_mqtt_info()
 
     def _load_app_config(self) -> dict[str, Any]:
-        """加载 config.py 中的 APP_CONFIG。"""
+        """加载 config.py 中的 APP_CONFIG，并叠加安全白名单 runtime_settings.json。"""
         module = ensure_config_module_loaded()
         app_config = getattr(module, "APP_CONFIG", None)
         if not isinstance(app_config, dict):
             raise ValueError("config.APP_CONFIG must be a dict")
-        return app_config
+        overlay = load_runtime_settings_file(self._runtime_settings_path)
+        return apply_runtime_settings_overlay(app_config, overlay)
 
     def get_config_path(self) -> Path:
         """返回配置文件路径。"""
         return self._config_path
+
+    def get_runtime_settings_path(self) -> Path:
+        """返回非敏感运行时 JSON 覆盖文件路径。"""
+        return self._runtime_settings_path
 
     def get_app_config(self, path: str | None = None, default: Any = None) -> Any:
         """获取运行时 APP_CONFIG。"""
@@ -87,12 +245,14 @@ class ConfigManager:
                 self._reload_listeners.append(callback)
 
     def reload_app_config(self) -> bool:
-        """重新加载 config.py，并同步运行时配置。"""
+        """重新加载 config.py 与 runtime_settings.json，并同步运行时配置。"""
         with self._state_lock:
             module = load_config_module(force_reload=True)
-            next_config = getattr(module, "APP_CONFIG", None)
-            if not isinstance(next_config, dict):
+            base_config = getattr(module, "APP_CONFIG", None)
+            if not isinstance(base_config, dict):
                 raise ValueError("config.APP_CONFIG must be a dict")
+            overlay = load_runtime_settings_file(self._runtime_settings_path)
+            next_config = apply_runtime_settings_overlay(base_config, overlay)
 
             previous_config = self._app_config
             self._app_config = next_config

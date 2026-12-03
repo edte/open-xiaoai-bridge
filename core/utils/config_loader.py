@@ -5,6 +5,7 @@ from pathlib import Path
 
 
 CONFIG_ENV_VAR = "CONFIG_PATH"
+RUNTIME_SETTINGS_ENV_VAR = "RUNTIME_SETTINGS_PATH"
 
 
 def get_config_path() -> Path:
@@ -13,6 +14,14 @@ def get_config_path() -> Path:
     if configured_path:
         return Path(configured_path).expanduser().resolve()
     return Path(__file__).resolve().parents[2] / "config.py"
+
+
+def get_runtime_settings_path() -> Path:
+    """Resolve optional non-secret runtime_settings.json path."""
+    configured_path = os.environ.get(RUNTIME_SETTINGS_ENV_VAR)
+    if configured_path:
+        return Path(configured_path).expanduser().resolve()
+    return get_config_path().with_name("runtime_settings.json")
 
 
 def ensure_config_module_loaded() -> Path:

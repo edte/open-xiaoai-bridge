@@ -6,6 +6,7 @@ raw PCM int16 mono bytes in, recognized text out.
 
 import base64
 import io
+import threading
 import time
 import uuid
 import wave
@@ -24,6 +25,24 @@ class _DoubaoASR:
     )
 
     VALID_MODES = {"standard", "flash"}
+
+    def __init__(self) -> None:
+        self._session_lock = threading.Lock()
+        self._http_session: Any = None
+
+    def _get_session(self):
+        """Return a persistent Keep-Alive requests.Session to reuse TLS across submit & polls."""
+        with self._session_lock:
+            if self._http_session is None:
+                import requests
+                from requests.adapters import HTTPAdapter
+
+                session = requests.Session()
+                adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                self._http_session = session
+            return self._http_session
 
     def _cfg(self, key: str, default: Any = None) -> Any:
         from core.utils.config import ConfigManager
@@ -136,13 +155,13 @@ class _DoubaoASR:
         return self._recognize_flash(pcm_bytes, sample_rate)
 
     def _recognize_standard(self, pcm_bytes: bytes, sample_rate: int) -> str:
-        import requests
-
+        t0 = time.monotonic()
+        session = self._get_session()
         request_id = str(uuid.uuid4())
         payload = self._build_payload(pcm_bytes, sample_rate)
         submit_timeout = self._timeout("submit_timeout", 10)
         query_timeout = self._timeout("query_timeout", 10)
-        poll_interval = self._timeout("poll_interval", 0.5)
+        poll_interval = max(0.05, self._timeout("poll_interval", 0.15))
         max_wait_seconds = self._timeout("max_wait_seconds", 20)
 
         logger.asr_event(
@@ -150,7 +169,7 @@ class _DoubaoASR:
             f"mode=standard, request_id={request_id}",
         )
 
-        response = requests.post(
+        response = session.post(
             self.STANDARD_SUBMIT_URL,
             headers=self._headers(request_id, include_sequence=True),
             json=payload,
@@ -165,9 +184,11 @@ class _DoubaoASR:
             self._raise_for_api_error(response, "standard submit")
 
         deadline = time.monotonic() + max_wait_seconds
+        first_poll = True
         while time.monotonic() < deadline:
-            time.sleep(poll_interval)
-            query_response = requests.post(
+            time.sleep(min(poll_interval, 0.10) if first_poll else poll_interval)
+            first_poll = False
+            query_response = session.post(
                 self.STANDARD_QUERY_URL,
                 headers=self._headers(request_id),
                 json={},
@@ -183,7 +204,11 @@ class _DoubaoASR:
                 self._raise_for_api_error(query_response, "standard query")
             if status_code == "20000000":
                 text = self._extract_text(query_response.json())
-                logger.debug(f"[ASR] Doubao recognized: {text}", module="ASR")
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                logger.info(
+                    f"[ASR] Doubao recognized in {elapsed_ms} ms: {text}",
+                    module="ASR",
+                )
                 return text
             if status_code in {"20000001", "20000002"}:
                 continue
@@ -198,8 +223,8 @@ class _DoubaoASR:
         )
 
     def _recognize_flash(self, pcm_bytes: bytes, sample_rate: int) -> str:
-        import requests
-
+        t0 = time.monotonic()
+        session = self._get_session()
         request_id = str(uuid.uuid4())
         payload = self._build_payload(pcm_bytes, sample_rate)
         submit_timeout = self._timeout("submit_timeout", 10)
@@ -209,7 +234,7 @@ class _DoubaoASR:
             f"mode=flash, request_id={request_id}",
         )
 
-        response = requests.post(
+        response = session.post(
             self.FLASH_RECOGNIZE_URL,
             headers=self._headers(request_id, include_sequence=True),
             json=payload,
@@ -228,7 +253,11 @@ class _DoubaoASR:
             self._raise_for_api_error(response, "flash recognize")
 
         text = self._extract_text(response.json())
-        logger.debug(f"[ASR] Doubao recognized: {text}", module="ASR")
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            f"[ASR] Doubao flash recognized in {elapsed_ms} ms: {text}",
+            module="ASR",
+        )
         return text
 
 

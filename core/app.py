@@ -281,22 +281,40 @@ class MainApp:
         self.config_watch_thread.start()
 
     def _watch_config_file(self):
-        """Poll config file for changes and hot-reload."""
+        """Poll config.py and runtime_settings.json for changes and hot-reload."""
         config_path = self.config.get_config_path()
-        last_mtime = None
+        runtime_path = (
+            self.config.get_runtime_settings_path()
+            if hasattr(self.config, "get_runtime_settings_path")
+            else None
+        )
+        last_signature = None
+
+        def _mtime_or_none(path) -> float | None:
+            if path is None:
+                return None
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return None
 
         while True:
             if self.shutdown_requested:
                 break
 
             try:
-                current_mtime = os.path.getmtime(config_path)
-                if last_mtime is None:
-                    last_mtime = current_mtime
-                elif current_mtime != last_mtime:
-                    last_mtime = current_mtime
+                current_signature = (
+                    _mtime_or_none(config_path),
+                    _mtime_or_none(runtime_path),
+                )
+                if last_signature is None:
+                    last_signature = current_signature
+                elif current_signature != last_signature:
+                    last_signature = current_signature
                     self.config.reload_app_config()
-                    logger.info(f"[Config] Reloaded runtime config from {config_path}")
+                    logger.info(
+                        f"[Config] Reloaded runtime config ({config_path}, {runtime_path})"
+                    )
             except Exception as exc:
                 logger.warning(f"[Config] Failed to reload config: {exc}")
 

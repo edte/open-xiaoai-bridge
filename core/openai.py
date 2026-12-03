@@ -7,6 +7,7 @@ including Hermes Agent API server mode.
 import asyncio
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -15,6 +16,54 @@ from core.utils.base import get_env
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
 from core.utils.chat_history import append_turn
+
+_STRONG_SENTENCE_ENDS = frozenset("。！？!?\n；;")
+_SOFT_CLAUSE_ENDS = frozenset("，,、：:")
+
+
+def extract_ready_sentences(
+    buffer: str,
+    *,
+    min_chars: int = 8,
+    max_clause_chars: int = 40,
+) -> tuple[list[str], str]:
+    """Split a streaming text buffer into ready-to-speak sentences and remainder."""
+    ready: list[str] = []
+    remaining = buffer
+
+    while remaining:
+        split_at = -1
+        for idx, ch in enumerate(remaining):
+            if ch in _STRONG_SENTENCE_ENDS:
+                candidate = remaining[: idx + 1].strip()
+                if len(candidate) >= min_chars or (ch == "\n" and candidate):
+                    split_at = idx + 1
+                    break
+            elif ch == "." and idx + 1 < len(remaining) and remaining[idx + 1].isspace():
+                candidate = remaining[: idx + 1].strip()
+                if len(candidate) >= max(min_chars, 12):
+                    split_at = idx + 1
+                    break
+
+        if split_at == -1 and len(remaining.strip()) >= max_clause_chars:
+            # Flush at a soft pause for very long unbroken sentences so TTS
+            # starts speaking without waiting for the end of a long paragraph.
+            for idx in range(len(remaining) - 1, -1, -1):
+                if remaining[idx] in _SOFT_CLAUSE_ENDS:
+                    candidate = remaining[: idx + 1].strip()
+                    if len(candidate) >= min_chars:
+                        split_at = idx + 1
+                        break
+
+        if split_at == -1:
+            break
+
+        chunk = remaining[:split_at].strip()
+        remaining = remaining[split_at:].lstrip()
+        if chunk:
+            ready.append(chunk)
+
+    return ready, remaining
 
 
 class OpenAIManager:
@@ -48,6 +97,7 @@ class OpenAIManager:
     _tts_speaker = None
     _session_tts_speakers: dict[str, str] = {}
     _tts_speed = 1.0
+    _streaming_tts = True
     _rule_prompt = ""
     _rule_prompt_url = ""
     _rule_prompt_cache: str | None = None
@@ -120,6 +170,7 @@ class OpenAIManager:
             else {}
         )
         cls._tts_speed = float(config.get("tts_speed", 1.0))
+        cls._streaming_tts = bool(config.get("streaming_tts", True))
         cls._rule_prompt = str(config.get("rule_prompt", "") or "")
         cls._rule_prompt_url = str(config.get("rule_prompt_url", "") or "").strip()
         cls._rule_prompt_cache = None
@@ -388,7 +439,74 @@ class OpenAIManager:
         return cls._extract_response_text(body)
 
     @classmethod
-    async def _request_picoclaw(cls, text: str, session_key: str) -> str:
+    def supports_streaming_tts(cls) -> bool:
+        """Whether the active backend supports sentence-by-sentence streaming TTS."""
+        if not cls._initialized:
+            cls.initialize_from_config()
+        return cls._enabled and cls._transport == "picoclaw" and cls._streaming_tts
+
+    @classmethod
+    async def stream_picoclaw_chat(
+        cls,
+        text: str,
+        sentence_queue: "asyncio.Queue[str | None]",
+    ) -> str | None:
+        """Stream a PicoClaw turn, pushing speakable sentences into sentence_queue."""
+        if not cls._initialized:
+            cls.initialize_from_config()
+        if not cls._enabled:
+            logger.warning("[OpenAI] stream_picoclaw_chat called but backend is disabled")
+            await sentence_queue.put(None)
+            return None
+
+        session_key = cls._session_key
+        history = cls._sessions.setdefault(session_key, [])
+        logger.user_speech(text, module=f"OpenAI({session_key})")
+
+        buf = ""
+
+        def _on_delta(delta: str) -> None:
+            nonlocal buf
+            buf += delta
+            ready, buf = extract_ready_sentences(buf)
+            for sentence in ready:
+                sentence_queue.put_nowait(sentence)
+
+        response_text: str | None = None
+        try:
+            response_text = await cls._request_picoclaw(
+                text, session_key, on_text_delta=_on_delta
+            )
+            tail = buf.strip()
+            if tail:
+                sentence_queue.put_nowait(tail)
+                buf = ""
+            if response_text:
+                logger.ai_response(response_text, module=f"OpenAI({session_key})")
+                cls._append_history(history, text, response_text)
+                append_turn(
+                    session_key=session_key,
+                    user_text=text,
+                    assistant_text=response_text,
+                    model=cls._model,
+                    rule_prompt=cls._rule_prompt,
+                )
+            return response_text
+        except Exception as exc:
+            cls.last_error = f"{type(exc).__name__}: {exc}"
+            logger.error(f"[OpenAI] Streaming PicoClaw chat failed: {cls.last_error}")
+            return None
+        finally:
+            await sentence_queue.put(None)
+
+    @classmethod
+    async def _request_picoclaw(
+        cls,
+        text: str,
+        session_key: str,
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> str:
         url = cls._base_url
         headers = cls._headers()
         lock = cls._ws_locks.setdefault(session_key, asyncio.Lock())
@@ -397,12 +515,21 @@ class OpenAIManager:
             try:
                 logger.debug(f"[PicoClaw] Sending message to session {session_id}")
                 async with aiohttp.ClientSession() as session:
-                    async with session.ws_connect(url, headers=headers, params={"session_id": session_id}) as socket:
-                        await socket.send_json({
-                            "type": "message.send",
-                            "id": uuid.uuid4().hex,
-                            "payload": {"content": text},
-                        })
+                    async with session.ws_connect(
+                        url, headers=headers, params={"session_id": session_id}
+                    ) as socket:
+                        await socket.send_json(
+                            {
+                                "type": "message.send",
+                                "id": uuid.uuid4().hex,
+                                "payload": {"content": text},
+                            }
+                        )
+                        active_msg_id: str | None = None
+                        latest_content = ""
+                        emitted_len = 0
+                        is_streaming_msg = False
+
                         async for event in socket:
                             if event.type == aiohttp.WSMsgType.ERROR:
                                 raise RuntimeError("PicoClaw WebSocket failed") from socket.exception()
@@ -412,15 +539,54 @@ class OpenAIManager:
                             payload = message.get("payload") or {}
                             kind = message.get("type")
                             if kind == "error":
-                                raise RuntimeError(payload.get("message") or "PicoClaw request failed")
-                            if message.get("session_id") != session_id or kind != "message.create":
+                                raise RuntimeError(
+                                    payload.get("message") or "PicoClaw request failed"
+                                )
+                            if message.get("session_id") != session_id:
                                 continue
-                            if payload.get("kind") or payload.get("thought") or payload.get("placeholder"):
+                            if kind not in ("message.create", "message.update"):
                                 continue
+                            if (
+                                payload.get("kind")
+                                or payload.get("thought")
+                                or payload.get("placeholder")
+                            ):
+                                continue
+
+                            msg_id = payload.get("message_id")
+                            if kind == "message.update" and active_msg_id and msg_id and msg_id != active_msg_id:
+                                continue
+                            if msg_id and active_msg_id is None:
+                                active_msg_id = msg_id
+
                             content = payload.get("content")
-                            if isinstance(content, str) and content.strip():
+                            if isinstance(content, str):
+                                if on_text_delta is not None and len(content) > emitted_len:
+                                    if emitted_len == 0 or content.startswith(latest_content):
+                                        on_text_delta(content[emitted_len:])
+                                        emitted_len = len(content)
+                                latest_content = content
+
+                            streaming_flag = payload.get("streaming")
+                            final_flag = payload.get("final")
+
+                            if streaming_flag is True and final_flag is not True:
+                                is_streaming_msg = True
+                                continue
+
+                            if final_flag is True:
                                 cls._ws_last_activity[session_key] = time.monotonic()
-                                return content.strip()
+                                return latest_content.strip()
+
+                            # Legacy / non-streaming single message.create frame.
+                            if kind == "message.create" and streaming_flag is not True:
+                                if latest_content.strip():
+                                    cls._ws_last_activity[session_key] = time.monotonic()
+                                    return latest_content.strip()
+
+                        if is_streaming_msg and latest_content.strip():
+                            cls._ws_last_activity[session_key] = time.monotonic()
+                            return latest_content.strip()
                 raise RuntimeError("PicoClaw closed the connection before replying")
             except (Exception, asyncio.CancelledError):
                 # A timed-out reply may still be in flight. Use a new session on retry.

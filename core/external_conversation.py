@@ -262,13 +262,56 @@ class ExternalConversationController:
             logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
             return "exit"
 
-        # 4. Send to backend and wait for response
+        # 4. Send to backend and play response (streaming pipelined TTS when supported)
         rule_prompt = (
             await self.backend.get_rule_prompt()
             if hasattr(self.backend, "get_rule_prompt")
             else getattr(self.backend, "_rule_prompt", "")
         )
         full_text = f"{text}\n[语音规则]\n{rule_prompt}" if rule_prompt else text
+        if (
+            hasattr(self.backend, "supports_streaming_tts")
+            and self.backend.supports_streaming_tts()
+            and hasattr(self.backend, "stream_picoclaw_chat")
+        ):
+            sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            llm_task = asyncio.create_task(
+                self.backend.stream_picoclaw_chat(full_text, sentence_queue)
+            )
+            await self._play_send_sound()
+
+            recording_stopped = False
+
+            async def _before_first_audio() -> None:
+                nonlocal recording_stopped
+                if not recording_stopped:
+                    recording_stopped = True
+                    await self._stop_recording()
+
+            played_count = await self._play_tts_stream(
+                sentence_queue,
+                on_before_first_audio=_before_first_audio,
+            )
+            response = await llm_task
+
+            if played_count == 0 and response is None:
+                logger.warning(
+                    f"No response from {self.BACKEND_NAME}",
+                    module=self.LOG_MODULE,
+                )
+                if not recording_stopped:
+                    recording_stopped = True
+                    await self._stop_recording()
+                speaker = get_speaker()
+                if speaker:
+                    await speaker.play(text="抱歉，我没有收到回复", blocking=True)
+
+            if recording_stopped:
+                await asyncio.sleep(0.2)
+                await self._start_recording()
+            logger.debug("Ready to listen", module=self.LOG_MODULE)
+            return "continue"
+
         # 先发出请求（不阻塞等回复），立即播"咻"给用户即时反馈，再等回复
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
         # 后者会立即清掉 Future，导致后续 _wait_response 拿不到回复
@@ -569,6 +612,30 @@ class ExternalConversationController:
             logger.debug(f"start_recording error: {exc}", module=self.LOG_MODULE)
 
     # ---- TTS ----
+
+    async def _play_tts_stream(
+        self,
+        sentence_queue: "asyncio.Queue[str | None]",
+        *,
+        on_before_first_audio=None,
+    ) -> int:
+        """Play streamed sentences via pipelined TTS."""
+        from core.services.tts.router import TTSRouter
+
+        self._playback_token = open_xiaoai_server.begin_playback_session()
+        try:
+            return await TTSRouter.play_sentence_stream(
+                sentence_queue,
+                configured_provider=getattr(self.backend, "_tts_provider", None),
+                tts_speaker=self.backend.get_tts_speaker_for_session_key(),
+                tts_speed=getattr(self.backend, "_tts_speed", 1.0),
+                playback_token=self._playback_token,
+                on_before_first_audio=on_before_first_audio,
+                should_continue=lambda: self.active,
+                log_prefix=self.BACKEND_NAME,
+            )
+        finally:
+            self._playback_token = None
 
     async def _play_tts(self, text: str):
         """Play text via Doubao TTS (blocks until playback finishes)."""

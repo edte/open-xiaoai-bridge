@@ -1,9 +1,11 @@
 """Doubao (Volcengine) Seed-TTS 3.0 HTTP streaming client."""
 
+import asyncio
 import base64
 import json
 import time
 import urllib.parse
+import weakref
 from collections.abc import Mapping
 from typing import Any
 
@@ -22,6 +24,34 @@ class DoubaoV3TTS:
     DEFAULT_SAMPLE_RATE = 24000
     DEFAULT_BIT_RATE = 64000
     DEFAULT_TIMEOUT = 60.0
+
+    # Persistent Keep-Alive aiohttp.ClientSession per running event loop to
+    # avoid repeating TCP+TLS handshakes across consecutive sentences & turns.
+    _shared_sessions: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession]" = (
+        weakref.WeakKeyDictionary()
+    )
+
+    @classmethod
+    def _get_shared_session(cls) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        session = cls._shared_sessions.get(loop)
+        if session is not None and not session.closed:
+            return session
+        connector = (
+            aiohttp.TCPConnector(limit=8, keepalive_timeout=60)
+            if hasattr(aiohttp, "TCPConnector")
+            else None
+        )
+        session = aiohttp.ClientSession(connector=connector)
+        cls._shared_sessions[loop] = session
+        return session
+
+    @classmethod
+    async def close_shared_session(cls) -> None:
+        loop = asyncio.get_running_loop()
+        session = cls._shared_sessions.pop(loop, None)
+        if session is not None and not session.closed:
+            await session.close()
 
     def __init__(
         self,
@@ -139,24 +169,26 @@ class DoubaoV3TTS:
                 raise RuntimeError(f"DoubaoV3 TTS error: {err}")
 
         timeout = aiohttp.ClientTimeout(total=self.timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(self.endpoint_url, json=payload, headers=headers) as resp:
-                if resp.status < 200 or resp.status >= 300:
-                    detail = (await resp.text())[:500]
-                    raise RuntimeError(f"DoubaoV3 TTS HTTP {resp.status}: {detail}")
+        session = self._get_shared_session()
+        async with session.post(
+            self.endpoint_url, json=payload, headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                detail = (await resp.text())[:500]
+                raise RuntimeError(f"DoubaoV3 TTS HTTP {resp.status}: {detail}")
 
-                async for chunk in resp.content.iter_any():
-                    buf.extend(chunk)
-                    while True:
-                        nl = buf.find(b"\n")
-                        if nl == -1:
-                            break
-                        line = bytes(buf[:nl])
-                        del buf[: nl + 1]
-                        _handle_line(line)
+            async for chunk in resp.content.iter_any():
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    _handle_line(line)
 
-                if buf:
-                    _handle_line(bytes(buf))
+            if buf:
+                _handle_line(bytes(buf))
 
         audio = b"".join(audio_parts)
         if not audio:
