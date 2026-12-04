@@ -115,6 +115,7 @@ class ExternalConversationController:
         self._loop: asyncio.AbstractEventLoop | None = None
         # Playback token for the current TTS session
         self._playback_token: int | None = None
+        self._recording_stopped: bool = False
 
     # ---- config helpers ----
 
@@ -202,27 +203,36 @@ class ExternalConversationController:
 
     async def _conversation_loop(self):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
+        try:
+            # Keep recording off until the wakeup sound finishes.
+            await self._stop_recording()
+            logger.debug("Recording stopped", module=self.LOG_MODULE)
+            await self._play_wakeup_sound()
+            await asyncio.sleep(0.15)
+            await self._start_recording()
+            logger.debug("Ready to listen", module=self.LOG_MODULE)
 
-        # Keep recording off until the wakeup sound finishes.
-        await self._stop_recording()
-        logger.debug("Recording stopped", module=self.LOG_MODULE)
-        await self._play_wakeup_sound()
-        await asyncio.sleep(0.15)
-        await self._start_recording()
-        logger.debug("Ready to listen", module=self.LOG_MODULE)
-
-        while self.active:
-            if self.uses_xiaoai_asr():
-                result = await self._run_one_turn_with_xiaoai_asr()
-            else:
-                result = await self._run_one_turn_with_local_asr()
-            if result in ("exit", "timeout"):
+            while self.active:
                 if self.uses_xiaoai_asr():
-                    await self._stop_xiaoai_native_listening()
-                await self._call_after_wakeup()
-                break
-            elif result == "error":
-                break
+                    result = await self._run_one_turn_with_xiaoai_asr()
+                else:
+                    result = await self._run_one_turn_with_local_asr()
+                if result in ("exit", "timeout"):
+                    if self.uses_xiaoai_asr():
+                        await self._stop_xiaoai_native_listening()
+                    await self._call_after_wakeup()
+                    break
+                elif result == "error":
+                    break
+        finally:
+            if self._recording_stopped:
+                try:
+                    await self._start_recording()
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to resume recording on loop exit: {exc}",
+                        module=self.LOG_MODULE,
+                    )
 
     async def _run_one_turn_with_local_asr(self) -> str:
         """Execute a single conversation turn.
@@ -597,6 +607,10 @@ class ExternalConversationController:
 
     async def _stop_recording(self):
         """Kill the remote arecord process so the mic doesn't pick up TTS."""
+        from core.xiaoai import XiaoAI
+
+        self._recording_stopped = True
+        XiaoAI.set_recording_paused(True)
         try:
             await open_xiaoai_server.stop_recording()
             logger.debug("Recording stopped", module=self.LOG_MODULE)
@@ -605,11 +619,16 @@ class ExternalConversationController:
 
     async def _start_recording(self):
         """Restart the remote arecord process to resume mic input."""
+        from core.xiaoai import XiaoAI
+
         try:
             await open_xiaoai_server.start_recording()
+            self._recording_stopped = False
+            XiaoAI.set_recording_paused(False)
             logger.debug("Recording started", module=self.LOG_MODULE)
         except Exception as exc:
-            logger.debug(f"start_recording error: {exc}", module=self.LOG_MODULE)
+            logger.warning(f"start_recording error: {exc}", module=self.LOG_MODULE)
+            XiaoAI.set_recording_paused(False)
 
     # ---- TTS ----
 

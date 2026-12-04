@@ -616,11 +616,18 @@ startLogin(false);
         GET /api/health
         Health check endpoint
         """
+        xiaoai = get_xiaoai()
+        audio_health = (
+            xiaoai.get_audio_input_health()
+            if xiaoai is not None and hasattr(xiaoai, "get_audio_input_health")
+            else {}
+        )
         return web.json_response({
             "success": True,
             "data": {
                 "status": "healthy",
-                "speaker_ready": get_speaker() is not None
+                "speaker_ready": get_speaker() is not None,
+                **audio_health,
             }
         })
 

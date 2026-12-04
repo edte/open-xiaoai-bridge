@@ -40,15 +40,18 @@ class WakeupSessionManager:
         - start_playing / start_recording: restart audio streams
         """
         speaker = get_speaker()
+        from core.xiaoai import XiaoAI
         if speaker:
             await speaker.stop_device_audio()
             import open_xiaoai_server
             await open_xiaoai_server.start_recording()
+            XiaoAI.set_recording_paused(False)
             return
 
         import open_xiaoai_server
         await open_xiaoai_server.stop_playing()
         await open_xiaoai_server.start_recording()
+        XiaoAI.set_recording_paused(False)
 
     def on_interrupt(self):
         logger.info("[Wakeup] XiaoAI wakeup — interrupting active sessions")

@@ -1,11 +1,12 @@
 import asyncio
+import os
 import threading
 import time
 
 import numpy as np
 import open_xiaoai_server
 
-from core.ref import get_speaker, set_xiaoai
+from core.ref import get_kws, get_speaker, set_xiaoai
 from core.services.audio.stream import GlobalStream
 from core.services.speaker import SpeakerManager
 from core.wakeup_session import EventManager
@@ -36,6 +37,17 @@ class XiaoAI:
     _suppressed_dialog_last_attempt: dict[str, float] = {}
     _MAX_SUPPRESSED_DIALOGS = 100
     _SUPPRESS_RETRY_INTERVAL = 0.35
+    _last_input_data_at: float | None = None
+    _speaker_seen_at: float | None = None
+    _recording_paused: bool = False
+    _recording_resumed_at: float | None = None
+    _recording_recovery_count: int = 0
+    _last_recovery_attempt_at: float | None = None
+    _recovery_backoff_sec: float = 20.0
+    _audio_watchdog_task: asyncio.Task | None = None
+    _AUDIO_WATCHDOG_INTERVAL: float = 10.0
+    _AUDIO_STALL_THRESHOLD: float = 20.0
+    _AUDIO_WATCHDOG_MAX_BACKOFF: float = 300.0
 
     @classmethod
     def refresh_runtime_config(cls, *_args):
@@ -108,7 +120,112 @@ class XiaoAI:
             )
 
     @classmethod
+    def set_recording_paused(cls, paused: bool) -> None:
+        cls._recording_paused = bool(paused)
+        if not paused:
+            cls._recording_resumed_at = time.monotonic()
+
+    @classmethod
+    def get_audio_input_health(cls) -> dict:
+        now = time.monotonic()
+        last_age = (
+            round(max(0.0, now - cls._last_input_data_at), 2)
+            if cls._last_input_data_at is not None
+            else None
+        )
+        kws = get_kws()
+        return {
+            "audio_input_active": last_age is not None and last_age < 5.0,
+            "last_audio_age_sec": last_age,
+            "recording_paused": cls._recording_paused,
+            "kws_paused": bool(getattr(kws, "paused", False)) if kws is not None else None,
+            "recording_recovery_count": cls._recording_recovery_count,
+        }
+
+    @classmethod
+    def _is_audio_input_enabled(cls) -> bool:
+        return os.environ.get("AUDIO_INPUT_ENABLE", "true").strip().lower() in (
+            "true",
+            "1",
+            "yes",
+            "on",
+        )
+
+    @classmethod
+    async def check_and_recover_audio_input(cls) -> bool:
+        """Restart remote arecord if speaker audio stalls unexpectedly while idle."""
+        if not cls._is_audio_input_enabled():
+            return False
+        if cls._speaker_seen_at is None or cls._recording_paused:
+            return False
+        kws = get_kws()
+        if kws is not None and getattr(kws, "paused", False):
+            return False
+
+        now = time.monotonic()
+        last_activity = (
+            cls._last_input_data_at
+            if cls._last_input_data_at is not None
+            else cls._speaker_seen_at
+        )
+        effective_activity = max(last_activity, cls._recording_resumed_at or 0.0)
+        if (now - effective_activity) < cls._AUDIO_STALL_THRESHOLD:
+            return False
+
+        if (
+            cls._last_recovery_attempt_at is not None
+            and (now - cls._last_recovery_attempt_at) < cls._recovery_backoff_sec
+        ):
+            return False
+
+        cls._last_recovery_attempt_at = now
+        cls._recording_recovery_count += 1
+        audio_age = now - last_activity
+        logger.warning(
+            f"[XiaoAI] ⚠️ 音频输入流已中断 {audio_age:.1f}s，"
+            f"第 {cls._recording_recovery_count} 次自动重启远端录音 (start_recording)"
+        )
+        cls._recovery_backoff_sec = min(
+            max(cls._recovery_backoff_sec, cls._AUDIO_STALL_THRESHOLD) * 2.0,
+            cls._AUDIO_WATCHDOG_MAX_BACKOFF,
+        )
+        try:
+            await open_xiaoai_server.start_recording()
+            return True
+        except Exception as exc:
+            logger.error(
+                f"[XiaoAI] 自动重启远端录音失败: {type(exc).__name__}: {exc}"
+            )
+            return False
+
+    @classmethod
+    async def _audio_input_watchdog(cls) -> None:
+        while True:
+            try:
+                await asyncio.sleep(cls._AUDIO_WATCHDOG_INTERVAL)
+                await cls.check_and_recover_audio_input()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error(
+                    f"[XiaoAI] Audio watchdog error: {type(exc).__name__}: {exc}"
+                )
+
+    @classmethod
+    def _start_audio_watchdog(cls) -> None:
+        if not cls._is_audio_input_enabled():
+            return
+        if cls._audio_watchdog_task is not None and not cls._audio_watchdog_task.done():
+            return
+        cls._audio_watchdog_task = asyncio.create_task(cls._audio_input_watchdog())
+
+    @classmethod
     def on_input_data(cls, data: bytes):
+        if data:
+            now = time.monotonic()
+            cls._last_input_data_at = now
+            cls._speaker_seen_at = now
+            cls._recovery_backoff_sec = cls._AUDIO_STALL_THRESHOLD
         audio_array = np.frombuffer(data, dtype=np.int16)
         if cls._input_gain_enabled and audio_array.size > 0:
             boosted = audio_array.astype(np.float32) * cls._input_gain
@@ -141,6 +258,8 @@ class XiaoAI:
 
         if not event_json.get("event"):
             return
+
+        cls._speaker_seen_at = time.monotonic()
 
         # 记录所有事件用于调试监听退出
         logger.debug(f"[XiaoAI] 📡 收到事件: {event_type} | 数据: {event_data}")
@@ -307,6 +426,7 @@ class XiaoAI:
         open_xiaoai_server.register_fn("on_input_data", cls.on_input_data)
         open_xiaoai_server.register_fn("on_event", cls.__on_event)
         cls.__init_background_event_loop()
+        cls._start_audio_watchdog()
         logger.info("[XiaoAI] 启动小爱音箱服务...")
         print(ASCII_BANNER)
         await open_xiaoai_server.start_server()
