@@ -288,7 +288,6 @@ class ExternalConversationController:
             llm_task = asyncio.create_task(
                 self.backend.stream_picoclaw_chat(full_text, sentence_queue)
             )
-            await self._play_send_sound()
 
             recording_stopped = False
 
@@ -326,7 +325,6 @@ class ExternalConversationController:
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
         # 后者会立即清掉 Future，导致后续 _wait_response 拿不到回复
         run_id = await self.backend._send_and_track(full_text)
-        await self._play_send_sound()
         response = await self.backend._wait_response(run_id) if run_id else None
         if response is None:
             logger.warning(f"No response from {self.BACKEND_NAME}", module=self.LOG_MODULE)
