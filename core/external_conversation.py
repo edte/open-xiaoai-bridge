@@ -222,6 +222,8 @@ class ExternalConversationController:
                         await self._stop_xiaoai_native_listening()
                     if result == "exit":
                         await self._call_after_wakeup()
+                    elif result == "timeout":
+                        await self._play_notify()
                     break
                 elif result == "error":
                     break
