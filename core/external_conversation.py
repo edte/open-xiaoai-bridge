@@ -217,10 +217,11 @@ class ExternalConversationController:
                     result = await self._run_one_turn_with_xiaoai_asr()
                 else:
                     result = await self._run_one_turn_with_local_asr()
-                if result in ("exit", "timeout"):
+                if result in ("exit", "exit_replied", "timeout"):
                     if self.uses_xiaoai_asr():
                         await self._stop_xiaoai_native_listening()
-                    await self._call_after_wakeup()
+                    if result == "exit":
+                        await self._call_after_wakeup()
                     break
                 elif result == "error":
                     break
@@ -266,11 +267,12 @@ class ExternalConversationController:
             logger.debug(f"ASR noise/empty ignored: {text!r}", module=self.LOG_MODULE)
             return "continue"
 
-        # 3. Check exit keywords (exact or short command only)
+        # 3. Check exit keywords (exact or short command only); still let the
+        # model generate a natural farewell reply before exiting.
         matched_exit = _match_exit_keyword(text, self.exit_keywords)
         if matched_exit:
             logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
-            return "exit"
+        next_state = "exit_replied" if matched_exit else "continue"
 
         # 4. Send to backend and play response (streaming pipelined TTS when supported)
         rule_prompt = (
@@ -319,7 +321,7 @@ class ExternalConversationController:
                 await asyncio.sleep(0.2)
                 await self._start_recording()
             logger.debug("Ready to listen", module=self.LOG_MODULE)
-            return "continue"
+            return next_state
 
         # 先发出请求（不阻塞等回复），立即播"咻"给用户即时反馈，再等回复
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
@@ -331,7 +333,7 @@ class ExternalConversationController:
             speaker = get_speaker()
             if speaker:
                 await speaker.play(text="抱歉，我没有收到回复")
-            return "continue"
+            return next_state
 
         # 5. Stop recording → TTS → brief acoustic tail fade → Start recording
         await self._stop_recording()
@@ -340,7 +342,7 @@ class ExternalConversationController:
         await self._start_recording()
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
-        return "continue"
+        return next_state
 
     async def _run_one_turn_with_xiaoai_asr(self) -> str:
         """Execute a single conversation turn using XiaoAI native ASR."""
@@ -355,7 +357,7 @@ class ExternalConversationController:
         matched_exit = _match_exit_keyword(text, self.exit_keywords)
         if matched_exit:
             logger.info(f"Exit keyword: {matched_exit} (text={text!r})", module=self.LOG_MODULE)
-            return "exit"
+        next_state = "exit_replied" if matched_exit else "continue"
 
         rule_prompt = (
             await self.backend.get_rule_prompt()
@@ -369,14 +371,14 @@ class ExternalConversationController:
             speaker = get_speaker()
             if speaker:
                 await speaker.play(text="抱歉，我没有收到回复")
-            return "continue"
+            return next_state
 
         await self._stop_recording()
         await self._play_tts(str(response))
         await self._play_notify()
         await self._start_recording()
         logger.debug("Ready for next XiaoAI native ASR round", module=self.LOG_MODULE)
-        return "continue"
+        return next_state
 
     # ---- VAD integration ----
 
