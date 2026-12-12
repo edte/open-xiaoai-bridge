@@ -677,6 +677,35 @@ class ExternalConversationController:
             self._playback_token = None
 
     async def _play_wakeup_sound(self):
+        """Play a live LLM greeting on wakeup, falling back to local sound."""
+        try:
+            rule_prompt = (
+                await self.backend.get_rule_prompt()
+                if hasattr(self.backend, "get_rule_prompt")
+                else getattr(self.backend, "_rule_prompt", "")
+            )
+            full_text = f"爱丽丝\n[语音规则]\n{rule_prompt}" if rule_prompt else "爱丽丝"
+            if (
+                hasattr(self.backend, "supports_streaming_tts")
+                and self.backend.supports_streaming_tts()
+                and hasattr(self.backend, "stream_picoclaw_chat")
+            ):
+                sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
+                llm_task = asyncio.create_task(
+                    self.backend.stream_picoclaw_chat(full_text, sentence_queue)
+                )
+                played_count = await self._play_tts_stream(sentence_queue)
+                response = await llm_task
+                if played_count > 0 or response:
+                    return
+            else:
+                response = await self.backend.send(full_text, wait_response=True)
+                if response:
+                    await self._play_tts(str(response))
+                    return
+        except Exception as exc:
+            logger.debug(f"Live wakeup reply error: {exc}", module=self.LOG_MODULE)
+
         sound_path = self._cfg("wakeup_sound")
         speaker = get_speaker() if sound_path else None
         if speaker:
