@@ -5,7 +5,6 @@ use open_xiaoai::services::connect::data::{Event, Request, Response, Stream};
 use open_xiaoai::services::connect::handler::MessageHandler;
 use open_xiaoai::services::connect::message::{MessageManager, WsStream};
 use open_xiaoai::services::connect::rpc::RPC;
-use open_xiaoai::services::speaker::SpeakerManager;
 use open_xiaoai::utils::task::TaskManager;
 use pyo3::types::PyBytes;
 use pyo3::types::PyString;
@@ -31,8 +30,6 @@ fn is_audio_input_enabled() -> bool {
 }
 
 async fn test() -> Result<(), AppError> {
-    SpeakerManager::play_text("已连接").await?;
-
     // Only start recording if audio input is enabled
     if is_audio_input_enabled() {
         let _ = RPC::instance()
