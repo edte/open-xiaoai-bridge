@@ -544,6 +544,14 @@ class OpenAIManager:
                                 )
                             if message.get("session_id") != session_id:
                                 continue
+                            if kind == "message.delete":
+                                deleted_id = payload.get("message_id")
+                                if active_msg_id is None or not deleted_id or deleted_id == active_msg_id:
+                                    active_msg_id = None
+                                    latest_content = ""
+                                    emitted_len = 0
+                                    is_streaming_msg = False
+                                continue
                             if kind not in ("message.create", "message.update"):
                                 continue
                             if (
@@ -556,7 +564,12 @@ class OpenAIManager:
                             msg_id = payload.get("message_id")
                             if kind == "message.update" and active_msg_id and msg_id and msg_id != active_msg_id:
                                 continue
-                            if msg_id and active_msg_id is None:
+                            if kind == "message.create" and msg_id and msg_id != active_msg_id:
+                                active_msg_id = msg_id
+                                latest_content = ""
+                                emitted_len = 0
+                                is_streaming_msg = False
+                            elif msg_id and active_msg_id is None:
                                 active_msg_id = msg_id
 
                             content = payload.get("content")

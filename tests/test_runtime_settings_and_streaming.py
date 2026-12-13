@@ -264,6 +264,64 @@ class PicoClawStreamingProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "已关灯。")
         self.assertEqual(deltas, ["已关灯。"])
 
+    async def test_streaming_cancel_via_message_delete_then_new_message(self):
+        frames = [
+            {
+                "type": "message.create",
+                "payload": {"message_id": "m1", "content": "我查一下", "streaming": True, "final": False},
+            },
+            {
+                "type": "message.delete",
+                "payload": {"message_id": "m1"},
+            },
+            {
+                "type": "message.create",
+                "payload": {"message_id": "m2", "content": "搜了一圈。", "streaming": True, "final": False},
+            },
+            {
+                "type": "message.update",
+                "payload": {"message_id": "m2", "content": "搜了一圈。还没出通知。", "streaming": False, "final": True},
+            },
+        ]
+        deltas: list[str] = []
+        fake_cls = self._make_fake_session(frames)
+        with patch.object(self.openai_mod.aiohttp, "ClientSession", fake_cls):
+            result = await self.mgr._request_picoclaw(
+                "春节咋放假",
+                "agent:alice:voice",
+                on_text_delta=deltas.append,
+            )
+
+        self.assertEqual(result, "搜了一圈。还没出通知。")
+        self.assertEqual(deltas, ["我查一下", "搜了一圈。", "还没出通知。"])
+
+    async def test_streaming_new_message_create_switches_active_msg_id(self):
+        frames = [
+            {
+                "type": "message.create",
+                "payload": {"message_id": "m1", "content": "我查一下", "streaming": True, "final": False},
+            },
+            {
+                "type": "message.create",
+                "payload": {"message_id": "m2", "content": "查到了。", "streaming": True, "final": False},
+            },
+            {
+                "type": "message.update",
+                "payload": {"message_id": "m2", "content": "查到了。放七天。", "streaming": False, "final": True},
+            },
+        ]
+        deltas: list[str] = []
+        fake_cls = self._make_fake_session(frames)
+        with patch.object(self.openai_mod.aiohttp, "ClientSession", fake_cls):
+            result = await self.mgr._request_picoclaw(
+                "春节咋放假",
+                "agent:alice:voice",
+                on_text_delta=deltas.append,
+            )
+
+        self.assertEqual(result, "查到了。放七天。")
+        self.assertEqual(deltas, ["我查一下", "查到了。", "放七天。"])
+
 
 class PipelinedTTSStreamTest(unittest.IsolatedAsyncioTestCase):
     async def test_doubao_v3_prefetches_next_sentence_during_playback(self):
